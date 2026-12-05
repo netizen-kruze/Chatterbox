@@ -46,9 +46,12 @@ public sealed class SttCaptureService : IDisposable
             waveIn.DataAvailable -= OnDataAvailable;
             waveIn.RecordingStopped -= OnRecordingStopped;
             waveIn.StopRecording();
-            waveIn.Dispose();
         }
         catch (Exception ex) { OnLog?.Invoke($"STT capture stop error: {ex.Message}"); }
+        // Released even when stopping failed: a device handle left open
+        // keeps the microphone busy for every other app.
+        try { waveIn.Dispose(); }
+        catch (Exception ex) { OnLog?.Invoke($"STT capture dispose error: {ex.Message}"); }
 
         _meterLevel = 0f;
     }

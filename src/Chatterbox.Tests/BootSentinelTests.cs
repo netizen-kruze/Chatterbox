@@ -29,11 +29,11 @@ public class BootSentinelTests : IDisposable
     public void ThePhaseFollowsTheRunAndIsReportedNextTime()
     {
         Assert.Null(BootSentinel.Arm("1.7.2"));
-        Assert.EndsWith("|boot", File.ReadAllText(_path));
+        Assert.Equal(BootSentinel.PhaseBoot, BootSentinel.Parse(File.ReadAllText(_path)).Phase);
         BootSentinel.Mark(BootSentinel.PhaseWindow);
-        Assert.EndsWith("|window", File.ReadAllText(_path));
+        Assert.Equal(BootSentinel.PhaseWindow, BootSentinel.Parse(File.ReadAllText(_path)).Phase);
         BootSentinel.Mark(BootSentinel.PhaseCaptions);
-        Assert.EndsWith("|captions", File.ReadAllText(_path));
+        Assert.Equal(BootSentinel.PhaseCaptions, BootSentinel.Parse(File.ReadAllText(_path)).Phase);
 
         // "The next start": the run above died with captions running.
         BootSentinel.ResetForTests();
@@ -92,6 +92,40 @@ public class BootSentinelTests : IDisposable
         Assert.True(previous.WantsSafeBoot(crashRecorded: true));
         Assert.True(previous.WantsSafeBoot(crashRecorded: false));
         Assert.True(previous.WantsSafeBoot(crashRecorded: null));
+    }
+
+    [Fact]
+    public void TwoUnansweredCaptionRunsInARowMakeASafeBoot()
+    {
+        // Run 1 dies during captions; its record gives no answer: no safe
+        // boot for run 2, but run 2's marker carries the count...
+        BootSentinel.Arm("1.7.5");
+        BootSentinel.Mark(BootSentinel.PhaseCaptions);
+        BootSentinel.ResetForTests();
+        var first = BootSentinel.Arm("1.7.5");
+        Assert.Equal(0, first!.UnknownStreak);
+        Assert.False(first.WantsSafeBoot(crashRecorded: null));
+        BootSentinel.Mark(BootSentinel.PhaseCaptions);   // ...through its own phase changes
+        // ...and when run 2 dies the same way, run 3 is held back.
+        BootSentinel.ResetForTests();
+        var second = BootSentinel.Arm("1.7.5");
+        Assert.Equal(1, second!.UnknownStreak);
+        Assert.True(second.WantsSafeBoot(crashRecorded: null));
+        Assert.Contains("in a row without an answer", CrashRecord.Describe(second, null, safeBoot: true));
+    }
+
+    [Fact]
+    public void AnAnswerOrACleanExitBreaksTheUnansweredStreak()
+    {
+        File.WriteAllText(_path, $"1.7.5|{DateTime.Now:o}|4242|captions|1|C:\\x\\Chatterbox.exe");
+        var previous = BootSentinel.Arm("1.7.5");
+        Assert.Equal(@"C:\x\Chatterbox.exe", previous!.ExePath);
+        Assert.False(previous.WantsSafeBoot(crashRecorded: false));   // answered: ended from outside
+        BootSentinel.Mark(BootSentinel.PhaseCaptions);
+        BootSentinel.ResetForTests();
+        var next = BootSentinel.Arm("1.7.5");
+        Assert.Equal(0, next!.UnknownStreak);
+        Assert.False(next.WantsSafeBoot(crashRecorded: null));
     }
 
     [Fact]
@@ -250,12 +284,23 @@ public class CrashRecordTests
         var finding = CrashRecord.Read(others, Exe);
         Assert.Empty(finding.Events);
         Assert.False(finding.Crashed);
-        // The update's helper runs as the staged copy of the app: that is it.
+        // The update's helper runs as the staged copy of the app: reported,
+        // but it is not the run's own crash (Codex audit C13).
         string helper =
             Ev + "<System><Provider Name='Application Error'/><EventID>1000</EventID>" +
             "<TimeCreated SystemTime='2026-09-05T05:36:58.0000000Z'/></System><EventData>" +
             "<Data Name='AppName'>Chatterbox.exe.new</Data></EventData></Event>";
-        Assert.True(CrashRecord.Read(helper, Exe).Crashed);
+        var helperFinding = CrashRecord.Read(helper, Exe);
+        Assert.False(helperFinding.Crashed);
+        Assert.Single(helperFinding.Helper);
+        var note = CrashRecord.Note(Run(BootSentinel.PhaseWindow), helperFinding);
+        Assert.Contains("update helper", note);
+        // A program whose name merely starts like the app's is not it.
+        string lookalike =
+            Ev + "<System><Provider Name='Application Error'/><EventID>1000</EventID>" +
+            "<TimeCreated SystemTime='2026-09-05T05:36:58.0000000Z'/></System><EventData>" +
+            "<Data Name='AppName'>Chatterbox.exe.backup.exe</Data></EventData></Event>";
+        Assert.False(CrashRecord.Read(lookalike, Exe).Crashed);
         // An entry without field names puts the program first.
         string unnamed =
             Ev + "<System><Provider Name='Application Error'/><EventID>1000</EventID>" +
@@ -301,6 +346,31 @@ public class CrashRecordTests
         Assert.Contains("Application Hang (1002)", finding.Events[0]);
         Assert.Contains("HangType: Top level window is idle", finding.Events[0]);
         Assert.True(Run(BootSentinel.PhaseCaptions).WantsSafeBoot(finding.Crashed));
+    }
+
+    [Fact]
+    public void AnotherRunsOrAnotherCopysCrashIsNotThisRuns()
+    {
+        string Crash(string pidHex, string path) =>
+            Ev + "<System><Provider Name='Application Error'/><EventID>1000</EventID>" +
+            "<TimeCreated SystemTime='2026-09-05T05:36:58.0000000Z'/></System><EventData>" +
+            "<Data Name='AppName'>Chatterbox.exe</Data>" +
+            $"<Data Name='ProcessId'>{pidHex}</Data><Data Name='AppPath'>{path}</Data></EventData></Event>";
+        const string Here = @"C:\Games\Chatterbox\Chatterbox.exe";
+        // Same pid (4242 = 0x1092) and path: ours.
+        Assert.True(CrashRecord.Read(Crash("0x1092", Here), Exe, pid: 4242, exePath: Here).Crashed);
+        // Another process (a second copy, a later run): not ours.
+        Assert.False(CrashRecord.Read(Crash("0x2000", Here), Exe, pid: 4242, exePath: Here).Crashed);
+        // Same pid number reused by a copy in another folder: not ours.
+        Assert.False(CrashRecord.Read(Crash("0x1092", @"D:\Other\Chatterbox.exe"), Exe, pid: 4242, exePath: Here).Crashed);
+        // Run's pid unknown (old marker): matched by name as before.
+        Assert.True(CrashRecord.Read(Crash("0x2000", Here), Exe).Crashed);
+        // An unnamed hang entry carries the pid third, in hex without 0x.
+        string hang = Ev + "<System><Provider Name='Application Hang'/><EventID>1002</EventID>" +
+                      "<TimeCreated SystemTime='2026-09-05T05:36:58.0000000Z'/></System><EventData>" +
+                      "<Data>Chatterbox.exe</Data><Data>1.7.4.0</Data><Data>1092</Data></EventData></Event>";
+        Assert.True(CrashRecord.Read(hang, Exe, pid: 4242).Crashed);
+        Assert.False(CrashRecord.Read(hang, Exe, pid: 4243).Crashed);
     }
 
     // ── crash, or ended from outside? ──

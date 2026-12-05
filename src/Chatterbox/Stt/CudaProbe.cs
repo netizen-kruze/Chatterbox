@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -87,15 +88,24 @@ public static class CudaProbe
         return (CudaVariant.None, $"the NVIDIA graphics driver is too old for GPU acceleration — update it ({facts})");
     }
 
+    // The driver installs nvcuda.dll into System32 and nowhere else. It is
+    // loaded from there by full path — never by bare name, which would let a
+    // copy in the app's folder, the current folder or on PATH answer first.
+    internal static string DriverPath => Path.Combine(Environment.SystemDirectory, "nvcuda.dll");
+
     private static Facts Probe()
     {
         if (!OperatingSystem.IsWindows()) return new Facts(false, 0, null, null, null);
-        if (!NativeLibrary.TryLoad("nvcuda.dll", out var handle)) return new Facts(false, 0, null, null, null);
-        NativeLibrary.Free(handle);
+        var path = DriverPath;
+        if (!File.Exists(path) || !NativeLibrary.TryLoad(path, out var handle)) return new Facts(false, 0, null, null, null);
         try
         {
-            var task = Task.Run(Ask);
-            return task.Wait(ProbeTimeoutMs) ? task.Result : new Facts(true, 0, null, null, "the driver did not answer in time");
+            var task = Task.Run(() => Ask(handle));
+            if (!task.Wait(ProbeTimeoutMs)) return new Facts(true, 0, null, null, "the driver did not answer in time");
+            return task.Result;
+            // The library stays loaded: the driver is loaded again by every
+            // CUDA user in the process anyway, and a hung probe may still be
+            // inside it.
         }
         catch (Exception ex)
         {
@@ -103,21 +113,34 @@ public static class CudaProbe
         }
     }
 
-    private static Facts Ask()
+    private delegate int CuInit(uint flags);
+    private delegate int CuDriverGetVersion(out int version);
+    private delegate int CuDeviceGetCount(out int count);
+    private delegate int CuDeviceGet(out int device, int ordinal);
+    private delegate int CuDeviceGetAttribute(out int value, int attribute, int device);
+    private delegate int CuDeviceGetName([Out] byte[] name, int length, int device);
+
+    private static T Export<T>(IntPtr lib, string name) where T : Delegate =>
+        Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(lib, name));
+
+    private static Facts Ask(IntPtr lib)
     {
         int api = 0;
-        try { if (cuDriverGetVersion(out int v) == 0) api = v; } catch (EntryPointNotFoundException) { }
-        int rc = cuInit(0);
+        if (NativeLibrary.TryGetExport(lib, "cuDriverGetVersion", out var getVersion) &&
+            Marshal.GetDelegateForFunctionPointer<CuDriverGetVersion>(getVersion)(out int v) == 0) api = v;
+        int rc = Export<CuInit>(lib, "cuInit")(0);
         if (rc != 0) return new Facts(true, api, null, null, $"cuInit returned {rc}");
-        if (cuDeviceGetCount(out int count) != 0 || count < 1) return new Facts(true, api, null, null, "the driver reports no CUDA device");
+        if (Export<CuDeviceGetCount>(lib, "cuDeviceGetCount")(out int count) != 0 || count < 1)
+            return new Facts(true, api, null, null, "the driver reports no CUDA device");
         // Device 0 is the one whisper.cpp uses.
-        if (cuDeviceGet(out int dev, 0) != 0) return new Facts(true, api, null, null, "device 0 could not be opened");
+        if (Export<CuDeviceGet>(lib, "cuDeviceGet")(out int dev, 0) != 0) return new Facts(true, api, null, null, "device 0 could not be opened");
+        var attribute = Export<CuDeviceGetAttribute>(lib, "cuDeviceGetAttribute");
         double? cc = null;
-        if (cuDeviceGetAttribute(out int major, 75, dev) == 0 && cuDeviceGetAttribute(out int minor, 76, dev) == 0)
+        if (attribute(out int major, 75, dev) == 0 && attribute(out int minor, 76, dev) == 0)
             cc = major + minor / 10.0;
         string? name = null;
         var buf = new byte[128];
-        if (cuDeviceGetName(buf, buf.Length, dev) == 0)
+        if (Export<CuDeviceGetName>(lib, "cuDeviceGetName")(buf, buf.Length, dev) == 0)
         {
             int n = Array.IndexOf(buf, (byte)0);
             name = Encoding.ASCII.GetString(buf, 0, n < 0 ? buf.Length : n).Trim();
@@ -125,11 +148,4 @@ public static class CudaProbe
         }
         return new Facts(true, api, cc, name, null);
     }
-
-    [DllImport("nvcuda.dll")] private static extern int cuInit(uint flags);
-    [DllImport("nvcuda.dll")] private static extern int cuDriverGetVersion(out int version);
-    [DllImport("nvcuda.dll")] private static extern int cuDeviceGetCount(out int count);
-    [DllImport("nvcuda.dll")] private static extern int cuDeviceGet(out int device, int ordinal);
-    [DllImport("nvcuda.dll")] private static extern int cuDeviceGetAttribute(out int value, int attribute, int device);
-    [DllImport("nvcuda.dll")] private static extern int cuDeviceGetName(byte[] name, int length, int device);
 }

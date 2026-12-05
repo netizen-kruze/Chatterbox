@@ -211,7 +211,30 @@ complete network activity:
 That is the entire list. The embedded WebView2 browser is additionally
 launched with its background networking, component updates, crash upload,
 and reliability pings disabled. Your speech is transcribed locally and is
-never transmitted anywhere, and so is its translation.
+never transmitted anywhere by Chatterbox, and so is its translation.
+
+**What VRChat does with your captions.** The captions go into VRChat's
+chatbox — that is the point — and VRChat shows the chatbox to the other
+players in your instance. Anything you say while captions run is visible to
+them as text, the same as typing it.
+
+**What stays on your PC** (in `%APPDATA%\Chatterbox`):
+
+- `stt_settings.json` and its backup `stt_settings.json.bak` — your choices,
+  including the auto-start list (the display names and VRChat user ids of the
+  players you added). A damaged settings file is kept as `.corrupt` for
+  diagnosis; delete the folder to reset everything.
+- `last_boot.log` and `error.log` — what happened at startup and what went
+  wrong, with your hardware, Windows version and microphone name. Your Windows
+  profile folder is written as `%USERPROFILE%`, so the account name does not
+  appear, and other programs' command-line arguments are not recorded. Have a
+  look before attaching them to a bug report.
+- `hotwords.txt` — only while captions run with name boost on: the names of
+  the players around you, handed to the speech engine. It is deleted when
+  captions stop.
+- Downloaded models and packs.
+
+Nothing in that folder is uploaded anywhere.
 
 ## Troubleshooting
 

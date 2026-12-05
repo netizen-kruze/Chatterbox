@@ -32,6 +32,12 @@ public sealed class TrayService : IDisposable
     private uint _taskbarCreatedMsg;
     private bool _disposed;
 
+    // True once the icon is actually in the notification area. Until then
+    // (or if it never gets there) closing the window must really exit:
+    // hiding it would leave a running app with no way back to it.
+    public bool IconShown => _iconShown;
+    private volatile bool _iconShown;
+
     public TrayService()
     {
         _wndProc = WndProc;
@@ -134,8 +140,9 @@ public sealed class TrayService : IDisposable
     private void AddIcon()
     {
         var data = MakeIconData();
-        if (!Shell_NotifyIconW(0 /* NIM_ADD */, ref data))
-            Shell_NotifyIconW(1 /* NIM_MODIFY */, ref data); // already present
+        if (Shell_NotifyIconW(0 /* NIM_ADD */, ref data) ||
+            Shell_NotifyIconW(1 /* NIM_MODIFY */, ref data)) // already present
+            _iconShown = true;
     }
 
     private void RemoveIcon()

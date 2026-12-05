@@ -46,7 +46,12 @@ public static class VcRuntime
         return missing.Count == 0 ? "present" : "MISSING " + string.Join(", ", missing);
     }
 
-    private static readonly HttpClient Http = new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(30) }) { Timeout = TimeSpan.FromMinutes(10) };
+    // A stalled transfer is cut by SttDownload's idle timeout and a server
+    // that never answers by its header deadline, as for every download.
+    private static readonly HttpClient Http = new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(30) }) { Timeout = Timeout.InfiniteTimeSpan };
+
+    // Microsoft's installer is about 25 MB; anything far larger is not it.
+    internal const long MaxInstallerBytes = 128L * 1024 * 1024;
 
     // Downloads, verifies and runs Microsoft's installer. The message is
     // ready to show either way.
@@ -56,12 +61,8 @@ public static class VcRuntime
         try
         {
             Directory.CreateDirectory(SttPaths.DataDir);
-            using (var response = await Http.GetAsync(InstallerUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
-            {
-                response.EnsureSuccessStatusCode();
-                await using var file = File.Create(path);
-                await response.Content.CopyToAsync(file, ct).ConfigureAwait(false);
-            }
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                await SttDownload.DownloadToFileAsync(Http, InstallerUrl, path, MaxInstallerBytes, sha, _ => { }, ct).ConfigureAwait(false);
             var problem = SignatureProblem(path);
             if (problem != null)
                 return (false, $"Microsoft's Visual C++ installer was downloaded but not run: {problem}. Install it by hand from {InstallerUrl}");

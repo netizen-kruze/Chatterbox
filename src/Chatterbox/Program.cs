@@ -52,8 +52,10 @@ internal static class Program
 
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int dwProcessId);
+    private const int ASFW_ANY = -1;
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int MessageBoxW(IntPtr hwnd, string text, string caption, uint type);
-    private const int SW_HIDE = 0, SW_SHOW = 5;
+    private const int SW_HIDE = 0, SW_SHOW = 5, SW_RESTORE = 9;
 
     [STAThread]
     private static int Main(string[] args)
@@ -102,8 +104,11 @@ internal static class Program
         // game's own command line. Launch the game FIRST, unconditionally —
         // even if another Chatterbox instance owns the mutex, VRChat must
         // start. In this mode the app also exits when the game exits.
-        bool withVrchat = false;
-        if (args.Length > 0 && File.Exists(args[0]))
+        // --vrchat-wrapper: a restart of an instance that was in this mode
+        // (an update, a runtime change) keeps it without starting the game
+        // a second time.
+        bool withVrchat = args.Contains(WrapperFlag);
+        if (!withVrchat && args.Length > 0 && File.Exists(args[0]))
         {
             try
             {
@@ -123,7 +128,17 @@ internal static class Program
         // chatbox, and race the settings file. (The game, if any, was
         // already launched above — the running instance takes it from here.)
         using var mutex = new Mutex(initiallyOwned: true, "Chatterbox-single-instance", out bool first);
-        if (!first) return 0;
+        if (!first)
+        {
+            // Started again by hand while the first copy sits in the tray:
+            // bring that window back instead of quitting without a word. A
+            // Steam wrapper launch only wanted the game, which has started.
+            if (!withVrchat) SignalShowExisting();
+            return 0;
+        }
+        _withVrchat = withVrchat;
+        // A later launch's request to show this window (see SignalShowExisting).
+        using var showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
 
         // Zero-telemetry policy: this app's only network traffic is the
         // user-initiated model/GPU downloads and localhost OSC. WebView2's
@@ -233,11 +248,26 @@ internal static class Program
             .RegisterWindowClosingHandler((_, _) =>
             {
                 if (_exiting) return false;          // real exit (tray menu)
+                if (!tray.IconShown)
+                {
+                    // No tray icon to come back through: closing is quitting.
+                    BootLog.Append("window closed with no tray icon — exiting instead of hiding");
+                    _exiting = true;
+                    return false;
+                }
                 ShowWindow(_window.WindowHandle, SW_HIDE); // hide to tray
                 return true;                          // cancel the close
             })
             .RegisterWebMessageReceivedHandler((_, raw) => OnUiMessage(ctrl, raw));
         if (webViewDir != null) _window.SetTemporaryFilesPath(webViewDir);
+        // The page is the app's own UI and nothing else: no developer tools
+        // in a release build, and no browser permissions (microphone,
+        // camera, location...) handed out silently — the microphone is
+        // captured natively, never through the page.
+#if !DEBUG
+        _window.SetDevToolsEnabled(false);
+#endif
+        _window.SetGrantBrowserPermissions(false);
         // The browser process carries the user agent on its command line:
         // identify it as this app's, not as a generic "Photino WebView" that
         // other Photino-based tooling on the machine may mistake for its own.
@@ -245,15 +275,26 @@ internal static class Program
         var icon = Path.Combine(UiDir, "app.ico");
         if (File.Exists(icon)) _window.SetIconFile(icon);
 
-        tray.OnOpen += () =>
+        void ShowMainWindow()
         {
-            if (!_windowUp) return;
-            _window.Invoke(() =>
+            if (!_windowUp || _exiting) return;
+            try
             {
-                ShowWindow(_window.WindowHandle, SW_SHOW);
-                SetForegroundWindow(_window.WindowHandle);
-            });
-        };
+                _window.Invoke(() =>
+                {
+                    ShowWindow(_window.WindowHandle, SW_RESTORE);
+                    ShowWindow(_window.WindowHandle, SW_SHOW);
+                    SetForegroundWindow(_window.WindowHandle);
+                });
+            }
+            catch (Exception ex) { ErrorLog.WriteEntry("ShowWindow", ex); }
+        }
+        tray.OnOpen += ShowMainWindow;
+        var showWaiter = ThreadPool.RegisterWaitForSingleObject(showRequest, (_, _) =>
+        {
+            BootLog.Append("another launch asked for the window — showing it");
+            ShowMainWindow();
+        }, null, Timeout.Infinite, executeOnlyOnce: false);
         tray.OnExit += () => RequestExit("the tray menu's Exit");
         // Sign-out, shutdown or restart: Windows ends the process right after
         // this, so it is a wanted exit, not a crash — the marker goes now.
@@ -287,10 +328,27 @@ internal static class Program
         // say so (the toast waits for the page like everything else).
         if (AppUpdater.LatestReleaseUrlOverride is { } updateSource)
             BootLog.Append($"update source overridden: {updateSource}");
-        if (new AppUpdater().FinishPendingUpdate() is { } updated)
+        var updater = new AppUpdater();
+        if (updater.FinishPendingUpdate() is { } updated)
         {
             BootLog.Append("update: " + updated);
             SendToUi("toast", new { ok = true, msg = "Chatterbox " + updated });
+        }
+        // A new version that has now started this many times without its
+        // page ever connecting is put back to the one it replaced.
+        if (updater.ShouldRollBack())
+        {
+            var relaunchArgs = ForwardedArgs(_args).ToList();
+            if (_withVrchat && !relaunchArgs.Contains(WrapperFlag)) relaunchArgs.Add(WrapperFlag);
+            var rollbackError = updater.StartRollback(relaunchArgs);
+            BootLog.Append(rollbackError == null
+                ? $"update: this version never reached its window in {AppUpdater.RollbackAfterBoots} starts — rolling back to the previous version"
+                : $"update: rollback could not start ({rollbackError})");
+            if (rollbackError == null)
+            {
+                BootSentinel.Clear();
+                return 0;
+            }
         }
         string? safeBootReason = null;
         if (unfinished != null && crashRecord != null)
@@ -337,6 +395,7 @@ internal static class Program
         _window.Load(Path.Combine(UiDir, "wwwroot", "index.html"));
         _window.WaitForClose();
         _exiting = true;
+        showWaiter.Unregister(null);
         if (_restartWhy != null) LaunchSuccessor(_restartWhy, ctrl.PendingUpdateSwap);
         // The watcher's poll must not reach a controller that is being
         // disposed (the usings unwind ctrl first); Stop waits for one in flight.
@@ -450,6 +509,7 @@ internal static class Program
         {
             var exe = Environment.ProcessPath ?? throw new InvalidOperationException("no process path");
             var args = ForwardedArgs(_args).ToList();
+            if (_withVrchat && !args.Contains(WrapperFlag)) args.Add(WrapperFlag);
             if (pendingSwap != null)
             {
                 if (AppUpdater.StartSwapHelper(pendingSwap, exe, relaunch: true, args) is { } helperError)
@@ -483,7 +543,26 @@ internal static class Program
     }
 
     private static readonly string[] ValueFlags = { "--data-dir", "--vrchat-log-dir", "--update-url" };
-    private static readonly string[] SwitchFlags = { "--assume-vrchat-running" };
+    private static readonly string[] SwitchFlags = { "--assume-vrchat-running", WrapperFlag };
+    private const string WrapperFlag = "--vrchat-wrapper";
+    private static bool _withVrchat;
+    private const int MaxUiMessageChars = 256 * 1024;
+
+    // Named per Windows session (Local\), like the single-instance mutex.
+    private const string ShowEventName = "Local\\Chatterbox-show-window";
+
+    private static void SignalShowExisting()
+    {
+        try
+        {
+            // The running copy may take the foreground: this process was
+            // just started by the user, so Windows lets it hand that over.
+            AllowSetForegroundWindow(ASFW_ANY);
+            if (EventWaitHandle.TryOpenExisting(ShowEventName, out var ev))
+                using (ev) ev.Set();
+        }
+        catch { /* the first copy is exiting; nothing to show */ }
+    }
 
     private static IEnumerable<string> ForwardedArgs(string[] args)
     {
@@ -517,18 +596,27 @@ internal static class Program
     // everything queued during boot (in order, ahead of this reply).
     private static void OnUiMessage(StandaloneSttController ctrl, string raw)
     {
+        // The page's messages are small {action,...} objects; anything else
+        // is not from it and is not acted on (nor does it count as the page
+        // having connected).
+        JObject msg;
+        try
+        {
+            if (raw.Length > MaxUiMessageChars) throw new InvalidDataException($"UI message of {raw.Length} chars");
+            msg = JObject.Parse(raw);
+            if (msg["action"]?.Type != JTokenType.String) throw new InvalidDataException("UI message without an action");
+        }
+        catch (Exception ex) { ErrorLog.WriteEntry("OnUiMessage", ex); return; }
         if (UiReady.TrySetResult())
         {
             BootLog.Append($"ui: page connected {Environment.TickCount64 - _bootTick} ms after start, " +
                            $"{ToUi.Reader.Count} queued message(s) released");
             BootSentinel.Mark(BootSentinel.PhaseWindow);   // the start made it; the marker now guards the run
+            // A just-installed update has proven it starts: drop its backup.
+            new AppUpdater().CommitUpdate();
             ctrl.UiConnected();
         }
-        try
-        {
-            var msg = JObject.Parse(raw);
-            ctrl.HandleMessage(msg["action"]?.ToString() ?? "", msg);
-        }
+        try { ctrl.HandleMessage(msg["action"]!.ToString(), msg); }
         catch (Exception ex) { ErrorLog.WriteEntry("OnUiMessage", ex); }
     }
 

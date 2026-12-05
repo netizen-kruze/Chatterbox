@@ -8,7 +8,11 @@ fake VRChat log in which a watched player is already present, then checks
 that the process survives, the page connected, the settings were read, the
 fake log was read (a world and one player), and the boot-time auto-start
 check ran (the exact path that crashed 1.2.4).
-Nothing touches the real %APPDATA%\Chatterbox or the real game log.
+Nothing touches the real %APPDATA%\Chatterbox or the real game log, and the
+exe under test is COPIED into the throwaway folder first: a start writes
+its native files beside the exe, which must not touch the build output or
+an installed copy. The fixture switches the startup update check off, so
+the test makes no network request.
 
   .\tools\smoke.ps1                       # after .\build.ps1 (uses publish\Chatterbox.exe)
   .\tools\smoke.ps1 -Exe C:\Tools\Chatterbox\Chatterbox.exe
@@ -30,13 +34,17 @@ if (Get-Process Chatterbox -ErrorAction SilentlyContinue) {
 $root = Join-Path $env:TEMP ('chatterbox-smoke-' + [guid]::NewGuid().ToString('N'))
 $data = Join-Path $root 'data'
 $logs = Join-Path $root 'vrchat'
-New-Item -ItemType Directory -Force $data, $logs | Out-Null
+$app = Join-Path $root 'app'
+New-Item -ItemType Directory -Force $data, $logs, $app | Out-Null
+Copy-Item $Exe (Join-Path $app 'Chatterbox.exe')
+$Exe = Join-Path $app 'Chatterbox.exe'
 
 # A returning user with one watched player and auto-start on.
 @'
 {
   "AutoStartEnabled": true,
-  "AutoStartFriends": [ { "Id": "usr_smoke-0000-0000-0000-000000000001", "Name": "SmokeTestPlayer" } ]
+  "CheckUpdatesAtStartup": false,
+  "AutoStartFriends": [ { "Id": "usr_5a0be000-0000-4000-8000-000000000001", "Name": "SmokeTestPlayer" } ]
 }
 '@ | Set-Content (Join-Path $data 'stt_settings.json') -Encoding UTF8
 
@@ -45,7 +53,7 @@ $stamp = Get-Date -Format 'yyyy.MM.dd HH:mm:ss'
 @"
 $stamp Log        -  [Behaviour] Joining wrld_smoke-0000-0000-0000-000000000001:1~private(usr_me)~region(us)
 $stamp Log        -  [Behaviour] Entering Room: Smoke Test World
-$stamp Log        -  [Behaviour] OnPlayerJoined SmokeTestPlayer (usr_smoke-0000-0000-0000-000000000001)
+$stamp Log        -  [Behaviour] OnPlayerJoined SmokeTestPlayer (usr_5a0be000-0000-4000-8000-000000000001)
 "@ | Set-Content (Join-Path $logs 'output_log_2026-01-01_00-00-00.txt') -Encoding UTF8
 
 $t0 = Get-Date

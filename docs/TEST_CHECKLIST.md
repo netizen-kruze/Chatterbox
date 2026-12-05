@@ -332,9 +332,19 @@ away (restore after this section).
 - [ ] Update flow, offline-safe: serve a fake release with
       `python -m http.server` — a `latest.json` in GitHub's release shape
       (tag `vX.Y.Z` above the build, an asset named
-      `Chatterbox-X.Y.Z-win-x64.zip`, notes containing
-      `SHA-256: <hash of that zip>`) — and launch a copy of the app with
+      `Chatterbox-X.Y.Z-win-x64.zip` and, since 1.8.0, its
+      `.manifest.json` and `.manifest.sig` beside it, every
+      `browser_download_url` on `http://127.0.0.1:8000/`) — and launch a
+      copy of the app with
       `--update-url http://127.0.0.1:8000/latest.json --data-dir <throwaway>`.
+      Make the pair with `build.ps1` (a build whose csproj says X.Y.Z) or
+      `dotnet run --project tools/ReleaseSigner -- sign <zip> X.Y.Z <key>`;
+      the app only accepts the publisher's key, so the test zip is signed
+      with the real one — keep it on this PC. Plain http is accepted for
+      127.0.0.1/localhost only (1.8.0); any other http address → "not
+      HTTPS". Unsigned (drop the two manifest assets) → "not signed";
+      a manifest signed with another key or edited by hand → "not signed
+      by Chatterbox's publisher key", nothing downloaded.
       Check → "Version X.Y.Z is available"; Update now → progress bar,
       "Installing…", Chatterbox exits and comes back by itself (1.7.2: the
       staged `Chatterbox.exe.new` runs as the helper — Task Manager shows
@@ -343,7 +353,7 @@ away (restore after this section).
       version; the old exe is never renamed while it runs); the new
       instance toasts "Chatterbox updated from … to X.Y.Z", `last_boot.log`
       carries the "update:" lines, and no `Chatterbox.exe.old` / `.new` is
-      left beside the exe. A wrong SHA-256 in the notes → "SHA-256
+      left beside the exe. A zip changed after signing → "SHA-256
       mismatch", nothing replaced. Update now while captions run → "Stop
       captions before updating". From a folder you can't write to
       (Program Files) → "Update failed — the app folder can't be written",
